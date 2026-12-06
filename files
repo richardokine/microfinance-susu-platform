@@ -1,0 +1,628 @@
+import os
+import shutil
+import sqlite3
+import requests
+from datetime import datetime
+from werkzeug.security import generate_password_hash
+
+
+DB_PATH = "susu_field.db"
+SMS_PROVIDER = os.environ.get("SMS_PROVIDER", "ARKESEL")
+ARKESEL_API_KEY = os.environ.get("ARKESEL_API_KEY", "")
+SMS_SENDER_ID = os.environ.get("SMS_SENDER_ID", "LiatettSusu")
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def backup_db():
+    if not os.path.exists(DB_PATH):
+        return
+    os.makedirs("backups", exist_ok=True)
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    backup_file = os.path.join("backups", f"susu_backup_{today_str}.db")
+    if not os.path.exists(backup_file):
+        src = sqlite3.connect(DB_PATH)
+        dst = sqlite3.connect(backup_file)
+        with dst:
+            src.backup(dst)
+        dst.close()
+        src.close()
+    # Keep only the 30 most recent daily backups
+    files = sorted(f for f in os.listdir("backups") if f.startswith("susu_backup_"))
+    for old_file in files[:-30]:
+        os.remove(os.path.join("backups", old_file))
+
+
+def init_db():
+    def init_db():
+        backup_db()
+        conn = get_db()
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, full_name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin', 'agent')), zone TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS clients (id INTEGER PRIMARY KEY AUTOINCREMENT, account_no TEXT UNIQUE NOT NULL, full_name TEXT NOT NULL, phone TEXT UNIQUE NOT NULL, phone_verified INTEGER DEFAULT 1, zone TEXT NOT NULL, daily_rate REAL NOT NULL, cycle_days INTEGER DEFAULT 0, balance REAL DEFAULT 0.0, assigned_agent_id INTEGER, created_at TEXT NOT NULL, FOREIGN KEY(assigned_agent_id) REFERENCES users(id))")
+    c.execute("CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, tx_type TEXT NOT NULL CHECK(tx_type IN ('deposit', 'withdrawal', 'commission')), amount REAL NOT NULL, days_credited INTEGER DEFAULT 0, balance_after REAL NOT NULL, sms_status TEXT, notes TEXT, created_at TEXT NOT NULL, FOREIGN KEY(client_id) REFERENCES clients(id), FOREIGN KEY(agent_id) REFERENCES users(id))")
+    c.execute("CREATE TABLE IF NOT EXISTS reconciliations (id INTEGER PRIMARY KEY AUTOINCREMENT, recon_date TEXT NOT NULL, agent_id INTEGER NOT NULL, expected_cash REAL NOT NULL, actual_cash REAL NOT NULL, variance REAL NOT NULL, status TEXT NOT NULL, notes TEXT, verified_by TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(recon_date, agent_id))")
+    c.execute("CREATE TABLE IF NOT EXISTS susu_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, group_code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, frequency TEXT NOT NULL CHECK(frequency IN ('Daily', 'Weekly')), contribution_amount REAL NOT NULL, current_round INTEGER DEFAULT 1, pot_balance REAL DEFAULT 0.0, assigned_agent_id INTEGER, created_at TEXT NOT NULL, FOREIGN KEY(assigned_agent_id) REFERENCES users(id))")
+    c.execute("CREATE TABLE IF NOT EXISTS group_members (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL, full_name TEXT NOT NULL, phone TEXT NOT NULL, turn_order INTEGER NOT NULL, paid_current_round INTEGER DEFAULT 0, has_received_pot INTEGER DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(group_id, phone), FOREIGN KEY(group_id) REFERENCES susu_groups(id))")
+    c.execute("CREATE TABLE IF NOT EXISTS group_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL, member_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, round_no INTEGER NOT NULL, tx_type TEXT NOT NULL CHECK(tx_type IN ('contribution', 'pot_payout', 'fee')), amount REAL NOT NULL, fee_amount REAL DEFAULT 0.0, sms_status TEXT, notes TEXT, created_at TEXT NOT NULL, FOREIGN KEY(group_id) REFERENCES susu_groups(id), FOREIGN KEY(member_id) REFERENCES group_members(id), FOREIGN KEY(agent_id) REFERENCES users(id))")
+
+    if not c.execute("SELECT 1 FROM users WHERE username = 'admin'").fetchone():
+        c.execute("INSERT INTO users (username, full_name, password_hash, role, zone) VALUES (?, ?, ?, ?, ?)", ("admin", "John Richard Okine (Admin)", generate_password_hash("admin123"), "admin", "All Zones"))
+    if not c.execute("SELECT 1 FROM users WHERE username = 'agent1'").fetchone():
+        c.execute("INSERT INTO users (username, full_name, password_hash, role, zone) VALUES (?, ?, ?, ?, ?)", ("agent1", "Field Collector 1", generate_password_hash("agent123"), "agent", "Osu / Central"))
+    conn.commit()
+    conn.close()
+
+
+def format_ghana_phone(phone):
+    cleaned = "".join(ch for ch in phone if ch.isdigit())
+    if cleaned.startswith("0") and len(cleaned) == 10:
+        return "233" + cleaned[1:]
+    if cleaned.startswith("233") and len(cleaned) == 12:
+        return cleaned
+    return cleaned
+
+
+def enforce_sms_limit(message, max_len=158):
+    ascii_msg = message.encode("ascii", "ignore").decode("ascii").strip()
+    return ascii_msg if len(ascii_msg) <= max_len else ascii_msg[: max_len - 3].rstrip() + "..."
+
+
+def send_sms_receipt(phone, message):
+    formatted_phone = format_ghana_phone(phone)
+    safe_msg = enforce_sms_limit(message, 158)
+    if not ARKESEL_API_KEY or SMS_PROVIDER == "MOCK":
+        print(f"[SMS LOG ({len(safe_msg)} chars) -> {formatted_phone}]: {safe_msg}")
+        return f"Logged ({len(safe_msg)}c)"
+    try:
+        if SMS_PROVIDER == "ARKESEL":
+            resp = requests.post(
+                "https://arkesel.com",
+                json={"sender": SMS_SENDER_ID, "message": safe_msg, "recipients": [formatted_phone]},
+                headers={"api-key": ARKESEL_API_KEY},
+                timeout=8,
+            )
+            return "Sent" if resp.status_code == 200 else f"Failed ({resp.status_code})"
+    except Exception as exc:
+        return f"Err: {str(exc)[:22]}"
+    return "Skipped"
+
+
+import os
+import sqlite3
+from datetime import datetime
+from functools import wraps
+from flask import Flask, request, redirect, url_for, session, render_template_string, flash, Response, send_file
+from werkzeug.security import generate_password_hash, check_password_hash
+from db_sms import get_db, init_db, send_sms_receipt, DB_PATH, backup_db
+from pages import BASE_HTML, LOGIN_HTML, DASHBOARD_HTML
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "liatett-susu-secret-key-2026")
+init_db()
+
+def login_required(role=None):
+    def decorator(f):
+        @wraps(f)
+        def wrapped(*args, **kwargs):
+            if "user_id" not in session:
+                return redirect(url_for("login"))
+            if role and session.get("role") != role:
+                flash("Access denied for your role.", "error")
+                return redirect(url_for("dashboard"))
+            return f(*args, **kwargs)
+        return wrapped
+    return decorator
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        conn.close()
+        if user and check_password_hash(user["password_hash"], password):
+            session["user_id"] = user["id"]
+            session["username"] = user["username"]
+            session["full_name"] = user["full_name"]
+            session["role"] = user["role"]
+            return redirect(url_for("dashboard"))
+        flash("Invalid username or password.", "error")
+    return render_template_string(BASE_HTML, content=LOGIN_HTML)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/")
+@login_required()
+def dashboard():
+    conn = get_db()
+    today = datetime.now().strftime("%Y-%m-%d")
+    recon_date = request.args.get("recon_date", today).strip() or today
+    tab = request.args.get("tab", "individual").strip()
+    q = request.args.get("q", "").strip()
+    all_agents = conn.execute("SELECT * FROM users WHERE role = 'agent' ORDER BY full_name ASC").fetchall()
+
+    if session["role"] == "admin":
+        clients = conn.execute("SELECT c.*, u.full_name AS agent_name FROM clients c LEFT JOIN users u ON c.assigned_agent_id = u.id WHERE c.full_name LIKE ? OR c.phone LIKE ? OR c.account_no LIKE ? ORDER BY c.id DESC", (f"%{q}%", f"%{q}%", f"%{q}%")).fetchall()
+        ind_today = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE tx_type = 'deposit' AND created_at LIKE ?", (f"{today}%",)).fetchone()[0]
+        grp_today = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM group_transactions WHERE tx_type = 'contribution' AND created_at LIKE ?", (f"{today}%",)).fetchone()[0]
+        today_total = ind_today + grp_today
+        total_liability = conn.execute("SELECT COALESCE(SUM(balance), 0) FROM clients").fetchone()[0]
+        total_commission = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE tx_type = 'commission'").fetchone()[0] + conn.execute("SELECT COALESCE(SUM(amount), 0) FROM group_transactions WHERE tx_type = 'fee'").fetchone()[0]
+        groups_raw = conn.execute("SELECT g.*, u.full_name AS agent_name FROM susu_groups g LEFT JOIN users u ON g.assigned_agent_id = u.id ORDER BY g.id DESC").fetchall()
+        recon_rows = []
+        for a in all_agents:
+            ind_s = conn.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE agent_id = ? AND tx_type = 'deposit' AND created_at LIKE ?", (a["id"], f"{recon_date}%")).fetchone()
+            grp_s = conn.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM group_transactions WHERE agent_id = ? AND tx_type = 'contribution' AND created_at LIKE ?", (a["id"], f"{recon_date}%")).fetchone()
+            saved = conn.execute("SELECT * FROM reconciliations WHERE recon_date = ? AND agent_id = ?", (recon_date, a["id"])).fetchone()
+            recon_rows.append({"agent": a, "tx_count": ind_s["cnt"] + grp_s["cnt"], "expected": ind_s["total"] + grp_s["total"], "saved": saved})
+        recent_tx = conn.execute("SELECT t.*, c.full_name AS client_name, c.account_no, u.full_name AS agent_name FROM transactions t JOIN clients c ON t.client_id = c.id JOIN users u ON t.agent_id = u.id ORDER BY t.id DESC LIMIT 12").fetchall()
+        my_user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        agent_recon = None
+    else:
+        clients = conn.execute("SELECT * FROM clients WHERE assigned_agent_id = ? AND (full_name LIKE ? OR phone LIKE ? OR account_no LIKE ?) ORDER BY full_name ASC", (session["user_id"], f"%{q}%", f"%{q}%", f"%{q}%")).fetchall()
+        ind_s = conn.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE agent_id = ? AND tx_type = 'deposit' AND created_at LIKE ?", (session["user_id"], f"{today}%")).fetchone()
+        grp_s = conn.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM group_transactions WHERE agent_id = ? AND tx_type = 'contribution' AND created_at LIKE ?", (session["user_id"], f"{today}%")).fetchone()
+        today_total = ind_s["total"] + grp_s["total"]
+        total_liability = sum(c["balance"] for c in clients)
+        total_commission = 0
+        groups_raw = conn.execute("SELECT g.*, u.full_name AS agent_name FROM susu_groups g LEFT JOIN users u ON g.assigned_agent_id = u.id WHERE g.assigned_agent_id = ? ORDER BY g.id DESC", (session["user_id"],)).fetchall()
+        recon_rows = []
+        saved_today = conn.execute("SELECT * FROM reconciliations WHERE recon_date = ? AND agent_id = ?", (today, session["user_id"])).fetchone()
+        agent_recon = {"tx_count": ind_s["cnt"] + grp_s["cnt"], "expected": today_total, "saved": saved_today}
+        recent_tx = conn.execute("SELECT t.*, c.full_name AS client_name, c.account_no FROM transactions t JOIN clients c ON t.client_id = c.id WHERE t.agent_id = ? ORDER BY t.id DESC LIMIT 10", (session["user_id"],)).fetchall()
+        my_user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+
+    groups = []
+    for g in groups_raw:
+        members = conn.execute("SELECT * FROM group_members WHERE group_id = ? ORDER BY turn_order ASC", (g["id"],)).fetchall()
+        groups.append({"info": g, "members": members, "next_recipient": next((m for m in members if m["has_received_pot"] == 0), None), "paid_count": sum(1 for m in members if m["paid_current_round"] == 1)})
+
+    agent_client_counts = {a["id"]: conn.execute("SELECT COUNT(*) FROM clients WHERE assigned_agent_id = ?", (a["id"],)).fetchone()[0] for a in all_agents} if session["role"] == "admin" else {}
+    if session["role"] == "admin":
+        recent_grp_tx = conn.execute("SELECT gt.*, g.group_code, g.name AS group_name, m.full_name AS member_name FROM group_transactions gt JOIN susu_groups g ON gt.group_id = g.id JOIN group_members m ON gt.member_id = m.id ORDER BY gt.id DESC LIMIT 10").fetchall()
+    else:
+        recent_grp_tx = conn.execute("SELECT gt.*, g.group_code, g.name AS group_name, m.full_name AS member_name FROM group_transactions gt JOIN susu_groups g ON gt.group_id = g.id JOIN group_members m ON gt.member_id = m.id WHERE gt.agent_id = ? ORDER BY gt.id DESC LIMIT 10", (session["user_id"],)).fetchall()
+    conn.close()
+
+    inner = render_template_string(DASHBOARD_HTML, clients=clients, all_agents=all_agents, agent_client_counts=agent_client_counts, today=today, today_total=today_total, total_liability=total_liability, total_commission=total_commission, recon_rows=recon_rows, recon_date=recon_date, agent_recon=agent_recon, recent_tx=recent_tx, recent_grp_tx=recent_grp_tx, my_user=my_user, groups=groups, tab=tab, q=q)
+    return render_template_string(BASE_HTML, content=inner)
+
+@app.route("/groups/add", methods=["POST"])
+@login_required()
+def add_group():
+    assigned_agent_id = int(request.form["assigned_agent_id"]) if session["role"] == "admin" else session["user_id"]
+    conn = get_db()
+    group_code = f"GRP-{101 + conn.execute('SELECT COUNT(*) FROM susu_groups').fetchone()[0]}"
+    conn.execute(
+        "INSERT INTO susu_groups (group_code, name, frequency, contribution_amount, assigned_agent_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (group_code, request.form["name"].strip(), request.form["frequency"], float(request.form["contribution_amount"]), assigned_agent_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    conn.commit()
+    conn.close()
+    flash(f"Group created ({group_code}).", "success")
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/groups/<int:group_id>/members/add", methods=["POST"])
+@login_required()
+def add_group_member(group_id):
+    full_name, phone = request.form["full_name"].strip(), request.form["phone"].strip()
+    conn = get_db()
+    group = conn.execute("SELECT * FROM susu_groups WHERE id = ?", (group_id,)).fetchone()
+    if group:
+        next_turn = conn.execute("SELECT COALESCE(MAX(turn_order), 0) + 1 FROM group_members WHERE group_id = ?", (group_id,)).fetchone()[0]
+        try:
+            conn.execute("INSERT INTO group_members (group_id, full_name, phone, turn_order, created_at) VALUES (?, ?, ?, ?, ?)", (group_id, full_name, phone, next_turn, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            conn.commit()
+            send_sms_receipt(phone, f"Liatett Group Susu: Added to {group['name']} ({group['group_code']}). Turn #{next_turn}. {group['frequency']}: GHS {group['contribution_amount']:.2f}.")
+            flash(f"{full_name} added at Turn #{next_turn}.", "success")
+        except sqlite3.IntegrityError:
+            flash("Phone number already in this group.", "error")
+    conn.close()
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/groups/<int:group_id>/contribute/<int:member_id>", methods=["POST"])
+@login_required()
+def record_group_contribution(group_id, member_id):
+    conn = get_db()
+    group = conn.execute("SELECT * FROM susu_groups WHERE id = ?", (group_id,)).fetchone()
+    member = conn.execute("SELECT * FROM group_members WHERE id = ? AND group_id = ?", (member_id, group_id)).fetchone()
+    if group and member and member["paid_current_round"] == 0:
+        amount = group["contribution_amount"]
+        new_pot = group["pot_balance"] + amount
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sms_status = send_sms_receipt(member["phone"], f"Liatett Group: GHS {amount:.2f} rec'd from {member['full_name']} ({group['group_code']} Rnd #{group['current_round']}). Pot: GHS {new_pot:.2f}.")
+        conn.execute("INSERT INTO group_transactions (group_id, member_id, agent_id, round_no, tx_type, amount, sms_status, created_at) VALUES (?, ?, ?, ?, 'contribution', ?, ?, ?)", (group_id, member_id, session["user_id"], group["current_round"], amount, sms_status, now))
+        conn.execute("UPDATE group_members SET paid_current_round = 1 WHERE id = ?", (member_id,))
+        conn.execute("UPDATE susu_groups SET pot_balance = ? WHERE id = ?", (new_pot, group_id))
+        conn.commit()
+        flash(f"GHS {amount:.2f} collected from {member['full_name']}. SMS: {sms_status}.", "success")
+    conn.close()
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/groups/<int:group_id>/payout", methods=["POST"])
+@login_required(role="admin")
+def payout_group_pot(group_id):
+    member_id, flat_fee = int(request.form["member_id"]), float(request.form["flat_fee"])
+    conn = get_db()
+    group = conn.execute("SELECT * FROM susu_groups WHERE id = ?", (group_id,)).fetchone()
+    member = conn.execute("SELECT * FROM group_members WHERE id = ? AND group_id = ?", (member_id, group_id)).fetchone()
+    if not group or not member or group["pot_balance"] <= 0 or flat_fee < 0 or flat_fee > group["pot_balance"]:
+        conn.close()
+        flash("Invalid pot payout or flat fee.", "error")
+        return redirect(url_for("dashboard", tab="groups"))
+
+    net_payout = group["pot_balance"] - flat_fee
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sms_status = send_sms_receipt(member["phone"], f"Liatett Group Pot Paid: GHS {net_payout:.2f} sent to {member['full_name']} ({group['group_code']} Rnd #{group['current_round']}). Fee: GHS {flat_fee:.2f}.")
+    conn.execute("INSERT INTO group_transactions (group_id, member_id, agent_id, round_no, tx_type, amount, fee_amount, sms_status, created_at) VALUES (?, ?, ?, ?, 'pot_payout', ?, ?, ?, ?)", (group_id, member_id, session["user_id"], group["current_round"], net_payout, flat_fee, sms_status, now))
+    if flat_fee > 0:
+        conn.execute("INSERT INTO group_transactions (group_id, member_id, agent_id, round_no, tx_type, amount, sms_status, notes, created_at) VALUES (?, ?, ?, ?, 'fee', ?, 'N/A', 'Manual flat pot fee', ?)", (group_id, member_id, session["user_id"], group["current_round"], flat_fee, now))
+    conn.execute("UPDATE group_members SET has_received_pot = 1 WHERE id = ?", (member_id,))
+    conn.execute("UPDATE group_members SET paid_current_round = 0 WHERE group_id = ?", (group_id,))
+    conn.execute("UPDATE susu_groups SET pot_balance = 0.0, current_round = current_round + 1 WHERE id = ?", (group_id,))
+    conn.commit()
+    conn.close()
+    flash(f"Net pot GHS {net_payout:.2f} paid (Fee: GHS {flat_fee:.2f}). Next round started.", "success")
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/groups/members/<int:member_id>/delete", methods=["POST"])
+@login_required(role="admin")
+def delete_group_member(member_id):
+    conn = get_db()
+    conn.execute("DELETE FROM group_members WHERE id = ?", (member_id,))
+    conn.commit()
+    conn.close()
+    flash("Member removed.", "success")
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/groups/<int:group_id>/delete", methods=["POST"])
+@login_required(role="admin")
+def delete_group(group_id):
+    conn = get_db()
+    conn.execute("DELETE FROM group_transactions WHERE group_id = ?", (group_id,))
+    conn.execute("DELETE FROM group_members WHERE group_id = ?", (group_id,))
+    conn.execute("DELETE FROM susu_groups WHERE id = ?", (group_id,))
+    conn.commit()
+    conn.close()
+    flash("Group deleted.", "success")
+    return redirect(url_for("dashboard", tab="groups"))
+
+
+@app.route("/clients/add", methods=["POST"])
+@login_required()
+def add_client():
+    full_name, phone, zone = request.form["full_name"].strip(), request.form["phone"].strip(), request.form["zone"].strip()
+    daily_rate = float(request.form["daily_rate"])
+    assigned_agent_id = int(request.form["assigned_agent_id"]) if session["role"] == "admin" else session["user_id"]
+    conn = get_db()
+    account_no = f"LSE-{1001 + conn.execute('SELECT COUNT(*) FROM clients').fetchone()[0]}"
+    try:
+        conn.execute("INSERT INTO clients (account_no, full_name, phone, phone_verified, zone, daily_rate, assigned_agent_id, created_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)", (account_no, full_name, phone, zone, daily_rate, assigned_agent_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        send_sms_receipt(phone, f"Welcome to Liatett Susu, {full_name}. Acct: {account_no}. Daily Rate: GHS {daily_rate:.2f}. Phone verified for SMS receipts.")
+        flash(f"Client {full_name} ({account_no}) registered.", "success")
+    except sqlite3.IntegrityError:
+        flash("Phone number already registered.", "error")
+    finally:
+        conn.close()
+    return redirect(url_for("dashboard", tab="individual"))
+
+
+@app.route("/clients/<int:client_id>/edit", methods=["POST"])
+@login_required(role="admin")
+def edit_client(client_id):
+    conn = get_db()
+    try:
+        conn.execute("UPDATE clients SET full_name = ?, phone = ?, zone = ?, daily_rate = ?, assigned_agent_id = ? WHERE id = ?", (request.form["full_name"].strip(), request.form["phone"].strip(), request.form["zone"].strip(), float(request.form["daily_rate"]), int(request.form["assigned_agent_id"]), client_id))
+        conn.commit()
+        flash("Client updated.", "success")
+    except sqlite3.IntegrityError:
+        flash("Phone number belongs to another client.", "error")
+    finally:
+        conn.close()
+    return redirect(url_for("dashboard", tab="individual"))
+
+
+@app.route("/clients/<int:client_id>/delete", methods=["POST"])
+@login_required(role="admin")
+def delete_client(client_id):
+    conn = get_db()
+    conn.execute("DELETE FROM transactions WHERE client_id = ?", (client_id,))
+    conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
+    conn.commit()
+    conn.close()
+    flash("Client deleted.", "success")
+    return redirect(url_for("dashboard", tab="individual"))
+
+
+@app.route("/agents/add", methods=["POST"])
+@login_required(role="admin")
+def add_agent():
+    conn = get_db()
+    try:
+        conn.execute("INSERT INTO users (username, full_name, password_hash, role, zone) VALUES (?, ?, ?, 'agent', ?)", (request.form["username"].strip(), request.form["full_name"].strip(), generate_password_hash(request.form["password"]), request.form["zone"].strip()))
+        conn.commit()
+        flash("Field agent created.", "success")
+    except sqlite3.IntegrityError:
+        flash("Username already exists.", "error")
+    finally:
+        conn.close()
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/agents/<int:agent_id>/reset-password", methods=["POST"])
+@login_required(role="admin")
+def reset_agent_password(agent_id):
+    conn = get_db()
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ? AND role = 'agent'", (generate_password_hash(request.form["new_password"]), agent_id))
+    conn.commit()
+    conn.close()
+    flash("Agent password updated.", "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/agents/<int:agent_id>/delete", methods=["POST"])
+@login_required(role="admin")
+def delete_agent(agent_id):
+    conn = get_db()
+    conn.execute("UPDATE clients SET assigned_agent_id = NULL WHERE assigned_agent_id = ?", (agent_id,))
+    conn.execute("UPDATE susu_groups SET assigned_agent_id = NULL WHERE assigned_agent_id = ?", (agent_id,))
+    conn.execute("DELETE FROM users WHERE id = ? AND role = 'agent'", (agent_id,))
+    conn.commit()
+    conn.close()
+    flash("Field agent deleted.", "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/admin/password", methods=["POST"])
+@login_required(role="admin")
+def change_admin_password():
+    conn = get_db()
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (generate_password_hash(request.form["new_password"]), session["user_id"]))
+    conn.commit()
+    conn.close()
+    flash("Admin password updated.", "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/reconcile", methods=["POST"])
+@login_required(role="admin")
+def save_reconciliation():
+    recon_date, agent_id = request.form["recon_date"], int(request.form["agent_id"])
+    expected_cash, actual_cash = float(request.form["expected_cash"]), float(request.form["actual_cash"])
+    variance = round(actual_cash - expected_cash, 2)
+    status = "Balanced" if abs(variance) < 0.01 else ("Shortage" if variance < 0 else "Overage")
+    conn = get_db()
+    conn.execute("INSERT INTO reconciliations (recon_date, agent_id, expected_cash, actual_cash, variance, status, notes, verified_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(recon_date, agent_id) DO UPDATE SET expected_cash=excluded.expected_cash, actual_cash=excluded.actual_cash, variance=excluded.variance, status=excluded.status, notes=excluded.notes, verified_by=excluded.verified_by, created_at=excluded.created_at", (recon_date, agent_id, expected_cash, actual_cash, variance, status, request.form.get("notes", "").strip(), session["full_name"], datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    conn.commit()
+    conn.close()
+    flash(f"Handover saved ({status}: GHS {variance:+.2f}).", "success")
+    return redirect(url_for("dashboard", recon_date=recon_date))
+
+
+@app.route("/deposit/<int:client_id>", methods=["POST"])
+@login_required()
+def record_deposit(client_id):
+    amount = float(request.form["amount"])
+    conn = get_db()
+    client = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if not client or amount <= 0:
+        conn.close()
+        flash("Invalid deposit.", "error")
+        return redirect(url_for("dashboard", tab="individual"))
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    days_added = max(1, int(round(amount / client["daily_rate"])))
+    new_balance, new_cycle_days = client["balance"] + amount, client["cycle_days"] + days_added
+    sms_status = send_sms_receipt(client["phone"], f"Liatett Susu: GHS {amount:.2f} rec'd for {client['account_no']}. Cycle: {min(new_cycle_days, 31)}/31d. Bal: GHS {new_balance:.2f}.")
+    conn.execute("INSERT INTO transactions (client_id, agent_id, tx_type, amount, days_credited, balance_after, sms_status, created_at) VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?)", (client_id, session["user_id"], amount, days_added, new_balance, sms_status, now))
+
+    if new_cycle_days >= 31:
+        commission = client["daily_rate"]
+        new_balance, new_cycle_days = max(0.0, new_balance - commission), new_cycle_days - 31
+        comm_status = send_sms_receipt(client["phone"], f"Liatett Susu 31d Cycle Done ({client['account_no']}). 1-day fee GHS {commission:.2f} deducted. Net Bal: GHS {new_balance:.2f}.")
+        conn.execute("INSERT INTO transactions (client_id, agent_id, tx_type, amount, days_credited, balance_after, sms_status, notes, created_at) VALUES (?, ?, 'commission', ?, 0, ?, ?, '31-day cycle 1-day fee', ?)", (client_id, session["user_id"], commission, new_balance, comm_status, now))
+        flash(f"Deposit + 31-day cycle complete (GHS {commission:.2f} fee deducted).", "success")
+    else:
+        flash(f"GHS {amount:.2f} recorded ({new_cycle_days}/31 days). SMS: {sms_status}.", "success")
+
+    conn.execute("UPDATE clients SET balance = ?, cycle_days = ? WHERE id = ?", (new_balance, new_cycle_days, client_id))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("dashboard", tab="individual"))
+
+
+@app.route("/withdraw/<int:client_id>", methods=["POST"])
+@login_required(role="admin")
+def record_withdrawal(client_id):
+    amount = float(request.form["amount"])
+    conn = get_db()
+    client = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if not client or amount <= 0 or amount > client["balance"]:
+        conn.close()
+        flash("Invalid payout amount.", "error")
+        return redirect(url_for("dashboard", tab="individual"))
+
+    new_balance = client["balance"] - amount
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sms_status = send_sms_receipt(client["phone"], f"Liatett Susu Payout: GHS {amount:.2f} paid out on {client['account_no']}. Remaining Bal: GHS {new_balance:.2f}.")
+    conn.execute("INSERT INTO transactions (client_id, agent_id, tx_type, amount, balance_after, sms_status, created_at) VALUES (?, ?, 'withdrawal', ?, ?, ?, ?)", (client_id, session["user_id"], amount, new_balance, sms_status, now))
+    conn.execute("UPDATE clients SET balance = ? WHERE id = ?", (new_balance, client_id))
+    conn.commit()
+    conn.close()
+    flash(f"Payout of GHS {amount:.2f} approved.", "success")
+    return redirect(url_for("dashboard", tab="individual"))
+
+
+@app.route("/export.csv")
+@login_required(role="admin")
+def export_csv():
+    conn = get_db()
+    rows = conn.execute("SELECT t.id, t.created_at, c.account_no, c.full_name, c.phone, t.tx_type, t.amount, t.balance_after, u.full_name AS agent, t.sms_status FROM transactions t JOIN clients c ON t.client_id = c.id JOIN users u ON t.agent_id = u.id ORDER BY t.id DESC").fetchall()
+    conn.close()
+    lines = ["TxID,Timestamp,AccountNo,ClientName,Phone,Type,AmountGHS,BalanceAfterGHS,Collector,SMSStatus"] + [f"{r['id']},{r['created_at']},{r['account_no']},\"{r['full_name']}\",{r['phone']},{r['tx_type']},{r['amount']:.2f},{r['balance_after']:.2f},\"{r['agent']}\",{r['sms_status']}" for r in rows]
+    return Response("\n".join(lines), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=liatett_susu_ledger.csv"})
+
+
+@app.route("/export-recon.csv")
+@login_required(role="admin")
+def export_recon_csv():
+    conn = get_db()
+
+@app.route("/backup-db")
+@login_required(role="admin")
+def download_db_backup():
+    backup_db()
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    return send_file(
+        DB_PATH,
+        as_attachment=True,
+        download_name=f"liatett_susu_backup_{stamp}.db",
+    )
+
+
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host="0.0.0.0", port=5000, debug=False)
+
+BASE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>LSE FIELD_APP</title>
+<style>
+*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+body{margin:0;background:#f1f5f9;color:#0f172a;padding-bottom:60px}
+nav{background:#065f46;color:#fff;padding:14px 16px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:20;box-shadow:0 2px 6px rgba(0,0,0,.15)}
+nav .brand{font-weight:800;font-size:18px;letter-spacing:-.3px}
+nav .sub{display:block;font-size:11px;color:#a7f3d0;margin-top:2px}
+nav a{background:#022c22;color:#fff;text-decoration:none;padding:7px 12px;border-radius:8px;font-size:12px;font-weight:700}
+main{max-width:540px;margin:0 auto;padding:14px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.card,.bg-white{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.text-xs{font-size:12px;color:#64748b;display:block}
+.text-lg,.text-base{font-size:17px;font-weight:800;color:#065f46;margin-top:3px;display:block}
+.text-slate-800{color:#1e293b}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:#e2e8f0;padding:5px;border-radius:12px;margin-bottom:14px}
+.tabs a{text-align:center;padding:9px 6px;border-radius:9px;font-size:12px;font-weight:700;text-decoration:none;color:#475569}
+.tabs a.bg-white{background:#fff;color:#065f46;box-shadow:0 1px 2px rgba(0,0,0,.08);margin:0;border:none}
+.bg-amber-50{background:#fffbeb;border:1px solid #fde68a;border-radius:12px;padding:12px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center}
+.bg-blue-50{background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:12px;margin-bottom:12px}
+details{background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:12px 14px;margin-bottom:12px}
+summary{font-weight:700;font-size:13px;color:#065f46;cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+input,select{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:9px;font-size:14px;margin-top:6px;margin-bottom:8px;background:#fff}
+button,.btn{background:#059669;color:#fff;border:none;border-radius:9px;padding:10px 14px;font-size:13px;font-weight:700;cursor:pointer;width:100%;margin-top:4px}
+button:hover{background:#047857}
+.bg-slate-800,.bg-slate-700,.bg-slate-900{background:#1e293b;color:#fff;text-decoration:none;padding:7px 10px;border-radius:8px;font-size:11px;font-weight:700;display:inline-block;width:auto}
+.bg-emerald-800{background:#065f46;color:#fff;text-decoration:none;padding:7px 10px;border-radius:8px;font-size:11px;font-weight:700;display:inline-block;width:auto}
+.bg-blue-800,.bg-blue-700{background:#1d4ed8}
+.bg-red-600{background:#dc2626;width:auto;padding:6px 10px;font-size:11px}
+.bg-red-100{background:#fee2e2;color:#991b1b;width:auto;padding:5px 9px}
+.flash-ok{background:#d1fae5;color:#065f46;border:1px solid #6ee7b7;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:12px}
+.flash-err{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:12px}
+.flex{display:flex;gap:8px;align-items:center}
+.justify-between{justify-content:space-between}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:#475569;margin:16px 0 8px}
+h3{margin:2px 0;font-size:16px;color:#0f172a}
+.p-3{padding:10px 0;border-bottom:1px solid #e2e8f0;font-size:12px}
+</style>
+</head>
+<body>
+<nav>
+  <div><span class="brand">LSE FIELD_APP</span>{% if session.get('full_name') %}<span class="sub">{{ session.get('full_name') }} ({{ session.get('role')|upper }})</span>{% endif %}</div>
+  {% if session.get('user_id') %}<a href="{{ url_for('logout') }}">Logout</a>{% endif %}
+</nav>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, msg in messages %}
+      <div class="{{ 'flash-err' if category == 'error' else 'flash-ok' }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+  {{ content|safe }}
+</main>
+</body>
+</html>"""
+
+LOGIN_HTML = """<div class="bg-white p-6 rounded-xl shadow-sm border border-slate-200 mt-6"><h1 class="text-xl font-bold mb-1">Field & Admin Sign In</h1><p class="text-xs text-slate-500 mb-4">Enter your assigned Susu credentials</p><form method="post" class="space-y-4"><div><label class="block text-xs font-semibold uppercase text-slate-600 mb-1">Username</label><input name="username" required class="w-full border rounded-lg p-3 text-base" placeholder="admin or agent1"></div><div><label class="block text-xs font-semibold uppercase text-slate-600 mb-1">Password</label><input type="password" name="password" required class="w-full border rounded-lg p-3 text-base" placeholder="********"></div><button class="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3 rounded-lg">Sign In</button></form></div>"""
+
+DASH_TOP = """
+<div class="grid">
+  <div class="bg-white p-3.5 rounded-xl border border-slate-200 shadow-sm"><span class="text-xs text-slate-500 block">Today's Total Cash</span><span class="text-lg font-extrabold text-emerald-700">GHS {{ "%.2f"|format(today_total) }}</span></div>
+  <div class="bg-white p-3.5 rounded-xl border border-slate-200 shadow-sm"><span class="text-xs text-slate-500 block">{{ 'Individual Balances' if session.role == 'admin' else 'My Zone Balances' }}</span><span class="text-lg font-extrabold text-slate-800">GHS {{ "%.2f"|format(total_liability) }}</span></div>
+</div>
+<div class="tabs">
+  <a href="{{ url_for('dashboard', tab='individual', q=q) }}" class="text-center py-2 rounded-lg text-xs font-bold {{ 'bg-white text-emerald-800 shadow-sm' if tab != 'groups' else 'text-slate-600' }}">Individual Susu ({{ clients|length }})</a>
+  <a href="{{ url_for('dashboard', tab='groups') }}" class="text-center py-2 rounded-lg text-xs font-bold {{ 'bg-white text-emerald-800 shadow-sm' if tab == 'groups' else 'text-slate-600' }}">Group Susu / Rotating Pot ({{ groups|length }})</a>
+</div>
+{% if session.role == 'agent' and agent_recon %}
+<div class="bg-blue-50 border border-blue-200 p-3.5 rounded-xl mb-4 flex justify-between items-center">
+  <div><span class="text-xs font-bold uppercase text-blue-900 block">My Daily Handover ({{ today }})</span><span class="text-xs text-blue-700">{{ agent_recon.tx_count }} collections</span></div>
+  <div class="text-right"><span class="font-extrabold text-blue-950 text-base block">GHS {{ "%.2f"|format(agent_recon.expected) }}</span>{% if agent_recon.saved %}<span class="text-[11px] font-bold px-2 py-0.5 rounded {{ 'bg-emerald-200 text-emerald-900' if agent_recon.saved.status == 'Balanced' else 'bg-red-200 text-red-900' }}">{{ agent_recon.saved.status }}</span>{% else %}<span class="text-[11px] font-semibold text-amber-800">Pending Handover</span>{% endif %}</div>
+  <div class="flex gap-1.5"><a href="{{ url_for('export_csv') }}" class="bg-slate-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Ledger CSV</a><a href="{{ url_for('export_recon_csv') }}" class="bg-emerald-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Recon CSV</a><a href="{{ url_for('download_db_backup') }}" class="bg-blue-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Backup DB</a></div>
+</div>
+{% endif %}
+{% if session.role == 'admin' %}
+<div class="bg-amber-50 border border-amber-200 p-3 rounded-xl mb-4 flex justify-between items-center">
+  <div><span class="text-xs text-amber-800 block">Total Commissions & Group Fees</span><span class="font-bold text-amber-950">GHS {{ "%.2f"|format(total_commission) }}</span></div>
+  <div class="flex gap-1.5"><a href="{{ url_for('export_csv') }}" class="bg-slate-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Ledger CSV</a><a href="{{ url_for('export_recon_csv') }}" class="bg-emerald-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Recon CSV</a><a href="{{ url_for('download_db_backup') }}" class="bg-blue-800 text-white text-xs font-semibold px-2.5 py-2 rounded-lg">Backup DB</a></div>
+</div>
+<details class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-3"><summary class="font-bold text-sm cursor-pointer text-blue-900">Daily Cash Reconciliation ({{ recon_date }})</summary><div class="mt-3 space-y-3">
+  <form method="get" class="flex gap-2"><input type="hidden" name="tab" value="{{ tab }}"><input type="date" name="recon_date" value="{{ recon_date }}" class="flex-1 border rounded-lg p-2 text-xs"><button class="bg-slate-800 text-white px-3 py-2 rounded-lg text-xs font-semibold">Load</button></form>
+  {% for r in recon_rows %}<div class="p-3 bg-slate-50 rounded-lg border border-slate-200"><div class="flex justify-between items-start mb-2"><div><span class="font-bold text-sm block">{{ r.agent.full_name }}</span><span class="text-xs text-slate-500">{{ r.agent.zone }} | {{ r.tx_count }} deposits</span></div><div class="text-right"><span class="text-[11px] text-slate-500 block">Expected</span><span class="font-extrabold text-emerald-800 text-sm">GHS {{ "%.2f"|format(r.expected) }}</span></div></div>{% if r.saved %}<div class="text-xs mb-2 p-2 rounded {{ 'bg-emerald-100 text-emerald-900' if r.saved.status == 'Balanced' else 'bg-red-100 text-red-900' }}">Handed Over: <strong>GHS {{ "%.2f"|format(r.saved.actual_cash) }}</strong> ({{ r.saved.status }}, Var: GHS {{ "%+.2f"|format(r.saved.variance) }})</div>{% endif %}<form method="post" action="{{ url_for('save_reconciliation') }}" class="space-y-2"><input type="hidden" name="recon_date" value="{{ recon_date }}"><input type="hidden" name="agent_id" value="{{ r.agent.id }}"><input type="hidden" name="expected_cash" value="{{ '%.2f'|format(r.expected) }}"><div class="flex gap-2"><input name="actual_cash" type="number" step="0.01" value="{{ '%.2f'|format(r.saved.actual_cash) if r.saved else '%.2f'|format(r.expected) }}" required class="w-32 border rounded p-1.5 text-xs font-bold bg-white"><input name="notes" value="{{ r.saved.notes if r.saved else '' }}" placeholder="Notes" class="flex-1 border rounded p-1.5 text-xs bg-white"></div><button class="w-full bg-blue-800 text-white py-1.5 rounded text-xs font-bold">Verify & Save</button></form></div>{% endfor %}
+</div></details>
+<details class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-4"><summary class="font-bold text-sm cursor-pointer text-slate-700">Manage Field Agents & Admin Security</summary><div class="mt-3 space-y-4">
+  <form method="post" action="{{ url_for('add_agent') }}" class="space-y-2 pb-3 border-b border-slate-200"><p class="text-xs font-bold uppercase text-slate-600">Create Field Agent</p><input name="full_name" required placeholder="Agent Full Name" class="w-full border rounded-lg p-2 text-sm"><div class="grid grid-cols-2 gap-2"><input name="username" required placeholder="Username" class="border rounded-lg p-2 text-sm"><input name="zone" required placeholder="Zone" class="border rounded-lg p-2 text-sm"></div><input name="password" type="password" required placeholder="Password" class="w-full border rounded-lg p-2 text-sm"><button class="w-full bg-slate-800 text-white font-bold py-2 rounded-lg text-xs">Create Agent</button></form>
+  {% for a in all_agents %}<div class="p-2.5 bg-slate-50 rounded-lg border border-slate-200 text-xs"><div class="flex justify-between items-center mb-2"><div><span class="font-bold text-sm">{{ a.full_name }}</span> (@{{ a.username }})<span class="block text-slate-500">{{ a.zone }} | Clients: {{ agent_client_counts.get(a.id, 0) }}</span></div><form method="post" action="{{ url_for('delete_agent', agent_id=a.id) }}"><button class="bg-red-600 text-white px-2.5 py-1 rounded font-semibold">Delete</button></form></div><form method="post" action="{{ url_for('reset_agent_password', agent_id=a.id) }}" class="flex gap-2"><input name="new_password" type="password" required placeholder="New password" class="flex-1 border rounded p-1.5 bg-white"><button class="bg-slate-700 text-white px-2.5 py-1.5 rounded font-semibold">Reset PW</button></form></div>{% endfor %}
+  <form method="post" action="{{ url_for('change_admin_password') }}" class="flex gap-2"><input name="new_password" type="password" required placeholder="New Admin Password" class="flex-1 border rounded-lg p-2 text-sm"><button class="bg-emerald-800 text-white px-3 py-2 rounded-lg text-xs font-bold">Update Admin PW</button></form>
+</div></details>
+{% endif %}
+"""
+DASH_BODY = """
+{% if tab == 'groups' %}
+  <details class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-4"><summary class="font-bold text-sm cursor-pointer text-emerald-800">+ Create Rotating Pot Susu Group</summary><form method="post" action="{{ url_for('add_group') }}" class="mt-3 space-y-3"><input name="name" required placeholder="Group Name" class="w-full border rounded-lg p-2.5 text-sm"><div class="grid grid-cols-2 gap-2"><select name="frequency" class="border rounded-lg p-2.5 text-sm bg-white"><option value="Daily">Daily</option><option value="Weekly">Weekly</option></select><input name="contribution_amount" type="number" step="0.01" required placeholder="Amount (GHS)" class="border rounded-lg p-2.5 text-sm"></div>{% if session.role == 'admin' %}<select name="assigned_agent_id" class="w-full border rounded-lg p-2.5 text-sm bg-white">{% for a in all_agents %}<option value="{{ a.id }}">{{ a.full_name }} ({{ a.zone }})</option>{% endfor %}</select>{% endif %}<button class="w-full bg-emerald-700 text-white font-bold py-2.5 rounded-lg text-sm">Create Group</button></form></details>
+  <div class="space-y-4 mb-6">{% for g in groups %}<div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+    <div class="flex justify-between items-start border-b border-slate-100 pb-3"><div><span class="text-xs font-mono font-bold text-emerald-700">{{ g.info.group_code }} | {{ g.info.frequency|upper }}</span><h3 class="font-bold text-base">{{ g.info.name }}</h3><p class="text-xs text-slate-500">Rate: <strong>GHS {{ "%.2f"|format(g.info.contribution_amount) }}</strong> | Round #{{ g.info.current_round }} ({{ g.paid_count }}/{{ g.members|length }} paid)</p><p class="text-xs text-emerald-800 mt-1">Next Pot: {% if g.next_recipient %}<strong>Turn #{{ g.next_recipient.turn_order }} - {{ g.next_recipient.full_name }}</strong>{% else %}<strong>All Paid Out</strong>{% endif %}</p></div><div class="text-right"><span class="text-xs text-slate-400 block">Pot</span><span class="font-extrabold text-emerald-800 text-base">GHS {{ "%.2f"|format(g.info.pot_balance) }}</span></div></div>
+    <div class="mt-3 space-y-2">{% for m in g.members %}<div class="p-2.5 rounded-lg border {{ 'bg-emerald-50 border-emerald-200' if m.paid_current_round else 'bg-slate-50 border-slate-200' }} flex justify-between items-center text-xs"><div><span class="font-bold">#{{ m.turn_order }} {{ m.full_name }}</span>{% if m.has_received_pot %}<span class="ml-1 bg-slate-700 text-white px-1.5 py-0.5 rounded text-[10px]">Paid Out</span>{% endif %}<span class="block text-slate-500">{{ m.phone }}</span></div><div class="flex items-center gap-1.5">{% if m.paid_current_round %}<span class="text-emerald-800 font-bold">Paid</span>{% else %}<form method="post" action="{{ url_for('record_group_contribution', group_id=g.info.id, member_id=m.id) }}"><button class="bg-emerald-600 text-white font-bold px-2.5 py-1.5 rounded">Collect GHS {{ "%.2f"|format(g.info.contribution_amount) }} + SMS</button></form>{% endif %}{% if session.role == 'admin' %}<form method="post" action="{{ url_for('delete_group_member', member_id=m.id) }}"><button class="bg-red-100 text-red-700 px-2 py-1.5 rounded font-bold">X</button></form>{% endif %}</div></div>{% endfor %}</div>
+    <details class="mt-3 pt-2 border-t border-slate-100"><summary class="text-xs font-semibold text-blue-800 cursor-pointer">+ Add Member (Phone Verified)</summary><form method="post" action="{{ url_for('add_group_member', group_id=g.info.id) }}" class="mt-2 flex gap-2"><input name="full_name" required placeholder="Member Name" class="flex-1 border rounded p-2 text-xs"><input name="phone" required placeholder="Phone" class="w-32 border rounded p-2 text-xs"><button class="bg-blue-700 text-white px-3 py-2 rounded text-xs font-bold">Add</button></form></details>
+    {% if session.role == 'admin' and g.info.pot_balance > 0 and g.next_recipient %}<div class="mt-3 pt-3 border-t border-slate-200 bg-amber-50 p-3 rounded-lg"><p class="text-xs font-bold text-amber-950 mb-2">Disburse Pot (GHS {{ "%.2f"|format(g.info.pot_balance) }}) to {{ g.next_recipient.full_name }}</p><form method="post" action="{{ url_for('payout_group_pot', group_id=g.info.id) }}" class="flex gap-2"><input type="hidden" name="member_id" value="{{ g.next_recipient.id }}"><input name="flat_fee" type="number" step="0.01" min="0" max="{{ g.info.pot_balance }}" required placeholder="Flat Fee (GHS)" class="w-36 border rounded p-2 text-xs font-bold bg-white"><button class="flex-1 bg-slate-900 text-white font-bold py-2 px-3 rounded text-xs">Pay Net Pot</button></form></div>{% endif %}
+    {% if session.role == 'admin' %}<form method="post" action="{{ url_for('delete_group', group_id=g.info.id) }}" class="mt-2 text-right"><button class="text-[11px] text-red-600 underline">Delete Group</button></form>{% endif %}
+  </div>{% endfor %}</div>
+{% else %}
+  <details class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm mb-4"><summary class="font-bold text-sm cursor-pointer text-emerald-800">+ Register Individual Client (Phone Verified)</summary><form method="post" action="{{ url_for('add_client') }}" class="mt-3 space-y-3"><input name="full_name" required placeholder="Client Full Name" class="w-full border rounded-lg p-2.5 text-sm"><input name="phone" required placeholder="Phone (e.g. 0241234567)" class="w-full border rounded-lg p-2.5 text-sm"><input name="zone" value="{{ my_user.zone if session.role == 'agent' else '' }}" required placeholder="Zone" class="w-full border rounded-lg p-2.5 text-sm"><input name="daily_rate" type="number" step="0.01" required placeholder="Daily Rate (GHS)" class="w-full border rounded-lg p-2.5 text-sm">{% if session.role == 'admin' %}<select name="assigned_agent_id" class="w-full border rounded-lg p-2.5 text-sm bg-white">{% for a in all_agents %}<option value="{{ a.id }}">{{ a.full_name }} ({{ a.zone }})</option>{% endfor %}</select>{% endif %}<button class="w-full bg-emerald-700 text-white font-bold py-2.5 rounded-lg text-sm">Save Client + SMS</button></form></details>
+  <form method="get" class="mb-4 flex gap-2"><input type="hidden" name="tab" value="individual"><input name="q" value="{{ q }}" placeholder="Search name, phone, or account..." class="flex-1 border rounded-lg p-2.5 text-sm bg-white"><button class="bg-emerald-700 text-white px-4 rounded-lg text-sm font-semibold">Search</button></form>
+  <div class="space-y-3 mb-6">{% for c in clients %}<div class="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+    <div class="flex justify-between items-start"><div><span class="text-xs font-mono text-emerald-700 font-bold">{{ c.account_no }}</span><h3 class="font-bold text-base">{{ c.full_name }}</h3><p class="text-xs text-slate-500">{{ c.phone }} | {{ c.zone }}</p><p class="text-xs text-slate-600 mt-1">Rate: <strong>GHS {{ "%.2f"|format(c.daily_rate) }}</strong> | Cycle: <strong>{{ c.cycle_days }}/31d</strong></p></div><div class="text-right"><span class="text-xs text-slate-400 block">Balance</span><span class="font-extrabold text-emerald-800 text-base">GHS {{ "%.2f"|format(c.balance) }}</span></div></div>
+    <form method="post" action="{{ url_for('record_deposit', client_id=c.id) }}" class="mt-3 pt-3 border-t border-slate-100 flex gap-2"><input name="amount" type="number" step="0.01" value="{{ '%.2f'|format(c.daily_rate) }}" required class="w-32 border rounded-lg p-2 text-sm font-bold"><button class="flex-1 bg-emerald-600 text-white font-bold py-2 px-3 rounded-lg text-sm">Record Deposit + SMS</button></form>
+    {% if session.role == 'admin' %}
+      {% if c.balance > 0 %}<form method="post" action="{{ url_for('record_withdrawal', client_id=c.id) }}" class="mt-2 flex gap-2"><input name="amount" type="number" step="0.01" max="{{ c.balance }}" placeholder="Payout GHS" required class="w-32 border rounded-lg p-2 text-xs"><button class="flex-1 bg-slate-700 text-white font-semibold py-2 px-3 rounded-lg text-xs">Approve Payout</button></form>{% endif %}
+           <details class="mt-2 pt-2 border-t border-slate-100"><summary class="text-xs font-semibold text-slate-500 cursor-pointer">Edit / Reassign / Delete Client</summary><form method="post" action="{{ url_for('edit_client', client_id=c.id) }}" class="mt-2 space-y-2"><input name="full_name" value="{{ c.full_name }}" required class="w-full border rounded p-1.5 text-xs"><div class="grid grid-cols-2 gap-2"><input name="phone" value="{{ c.phone }}" required class="border rounded p-1.5 text-xs"><input name="zone" value="{{ c.zone }}" required class="border rounded p-1.5 text-xs"></div><div class="grid grid-cols-2 gap-2"><input name="daily_rate" type="number" step="0.01" value="{{ '%.2f'|format(c.daily_rate) }}" required class="border rounded p-1.5 text-xs"><select name="assigned_agent_id" class="border rounded p-1.5 text-xs bg-white">{% for a in all_agents %}<option value="{{ a.id }}" {{ 'selected' if a.id == c.assigned_agent_id else '' }}>{{ a.full_name }}</option>{% endfor %}</select></div><button class="w-full bg-blue-700 text-white py-1.5 rounded text-xs font-bold">Save Changes</button></form><form method="post" action="{{ url_for('delete_client', client_id=c.id) }}" class="mt-2"><button class="w-full bg-red-600 text-white py-1.5 rounded text-xs font-bold">Delete Client</button></form></details>
+    {% endif %}
+  </div>{% endfor %}</div>
+{% endif %}
+<h2>Recent Individual Audit Log</h2>
+<div class="bg-white">{% for tx in recent_tx %}<div class="p-3 flex justify-between"><div><strong>{{ tx.client_name }}</strong> ({{ tx.tx_type|upper }})<span class="text-xs">{{ tx.created_at }} | SMS: {{ tx.sms_status }}</span></div><strong>{{ '-' if tx.tx_type != 'deposit' else '+' }}GHS {{ "%.2f"|format(tx.amount) }}</strong></div>{% else %}<div class="p-3 text-xs">No individual transactions yet.</div>{% endfor %}</div>
+<h2>Recent Group Audit Log</h2>
+<div class="bg-white">{% for gx in recent_grp_tx %}<div class="p-3 flex justify-between"><div><strong>{{ gx.member_name }}</strong> ({{ gx.group_code }} Rnd #{{ gx.round_no }} - {{ gx.tx_type|upper }})<span class="text-xs">{{ gx.created_at }} | SMS: {{ gx.sms_status }}</span></div><strong>{{ '-' if gx.tx_type != 'contribution' else '+' }}GHS {{ "%.2f"|format(gx.amount) }}</strong></div>{% else %}<div class="p-3 text-xs">No group transactions yet.</div>{% endfor %}</div>
+"""
+
+DASHBOARD_HTML = DASH_TOP + DASH_BODY
